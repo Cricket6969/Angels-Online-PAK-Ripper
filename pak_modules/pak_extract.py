@@ -1,4 +1,5 @@
 import os
+import threading
 import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -110,13 +111,42 @@ def extract_one_entry(f, entry: dict, cft_sig: bytes, out_root: str) -> tuple[bo
     return False, f"unknown method {method} (wrote .raw)"
 
 
-def _extract_entry_worker(pak_path: str, entry: dict, cft_sig: bytes, out_root: str) -> tuple[str, bool, str]:
+def _wait_if_paused(run_event: threading.Event | None, stop_event: threading.Event | None) -> bool:
+    if not run_event:
+        return False
+    while not run_event.is_set():
+        if stop_event and stop_event.is_set():
+            return True
+        run_event.wait(0.1)
+    return False
+
+
+def _extract_entry_worker(
+    pak_path: str,
+    entry: dict,
+    cft_sig: bytes,
+    out_root: str,
+    run_event: threading.Event | None,
+    stop_event: threading.Event | None,
+) -> tuple[str, bool, str]:
+    if stop_event and stop_event.is_set():
+        return entry["name"], False, "stopped"
+    if _wait_if_paused(run_event, stop_event):
+        return entry["name"], False, "stopped"
     with open(pak_path, "rb") as f:
         ok, msg = extract_one_entry(f, entry, cft_sig, out_root)
     return entry["name"], ok, msg
 
 
-def extract_pak(pak_path: str, output_base: str, progress_cb=None, log_cb=None, threads: int = 1) -> dict:
+def extract_pak(
+    pak_path: str,
+    output_base: str,
+    progress_cb=None,
+    log_cb=None,
+    threads: int = 1,
+    run_event: threading.Event | None = None,
+    stop_event: threading.Event | None = None,
+) -> dict:
     pak_name = os.path.splitext(os.path.basename(pak_path))[0]
     out_root = os.path.join(output_base, pak_name)
     os.makedirs(out_root, exist_ok=True)
@@ -140,6 +170,7 @@ def extract_pak(pak_path: str, output_base: str, progress_cb=None, log_cb=None, 
 
     ok_count = 0
     fail_count = 0
+    stopped = False
 
     if log_cb:
         sig_txt = "PK0102" if cft_info["sig"] == SIG_CEN_PK else "OD0102"
@@ -150,6 +181,12 @@ def extract_pak(pak_path: str, output_base: str, progress_cb=None, log_cb=None, 
     if threads == 1 or total <= 1:
         with open(pak_path, "rb") as f:
             for i, e in enumerate(entries, start=1):
+                if stop_event and stop_event.is_set():
+                    stopped = True
+                    break
+                if _wait_if_paused(run_event, stop_event):
+                    stopped = True
+                    break
                 if progress_cb:
                     progress_cb(i, total, pak_name, e["name"])
 
@@ -164,19 +201,32 @@ def extract_pak(pak_path: str, output_base: str, progress_cb=None, log_cb=None, 
         completed = 0
         with ThreadPoolExecutor(max_workers=threads) as executor:
             futures = [
-                executor.submit(_extract_entry_worker, pak_path, e, cft_info["sig"], out_root)
+                executor.submit(
+                    _extract_entry_worker,
+                    pak_path,
+                    e,
+                    cft_info["sig"],
+                    out_root,
+                    run_event,
+                    stop_event,
+                )
                 for e in entries
             ]
             for future in as_completed(futures):
                 name, ok, msg = future.result()
                 completed += 1
+                if stop_event and stop_event.is_set():
+                    stopped = True
+                    for pending in futures:
+                        pending.cancel()
+                    break
                 if progress_cb:
                     progress_cb(completed, total, pak_name, name)
                 if ok:
                     ok_count += 1
                 else:
                     fail_count += 1
-                    if log_cb:
+                    if log_cb and msg != "stopped":
                         log_cb(f"[FAIL] {pak_name}: {name} -> {msg}")
 
     return {
@@ -186,4 +236,5 @@ def extract_pak(pak_path: str, output_base: str, progress_cb=None, log_cb=None, 
         "ok": ok_count,
         "failed": fail_count,
         "footer": footer,
+        "stopped": stopped,
     }

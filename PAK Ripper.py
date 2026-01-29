@@ -1,4 +1,4 @@
-from pak_modules.app_gui import App
+from app_gui import App
 
 
 def main():

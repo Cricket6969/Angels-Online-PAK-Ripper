@@ -5,6 +5,9 @@
 python "PAK Ripper.py"
 ```
 
+### Windows executable
+If you downloaded a release asset, unzip `PAK-Ripper-windows.zip` and run `PAK-Ripper.exe`.
+
 ## Extract a Single PAK
 1. Select **Single PAK**.
 2. Click **Select…** and choose a `.pak` file.

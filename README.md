@@ -17,3 +17,14 @@ python "PAK Ripper.py"
 ```
 
 For detailed usage steps, see [USAGE.md](USAGE.md).
+
+## Build a Windows .exe
+```bash
+python -m pip install -r requirements-build.txt
+pyinstaller --noconsole --onefile --name "PAK-Ripper" --collect-submodules pak_modules "PAK Ripper.py"
+```
+
+The executable will be created at `dist/PAK-Ripper.exe`.
+
+## Release
+Tag a release with `v*` (for example, `v1.0.0`). The GitHub Actions workflow will build the Windows executable and attach `PAK-Ripper-windows.zip` to the release.

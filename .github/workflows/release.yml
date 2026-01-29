@@ -1,0 +1,38 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install build dependencies
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build Windows exe
+        run: |
+          pyinstaller \
+            --noconsole \
+            --onefile \
+            --name "PAK-Ripper" \
+            --collect-submodules pak_modules \
+            "PAK Ripper.py"
+
+      - name: Package release asset
+        run: |
+          powershell -Command "Compress-Archive -Path 'dist/PAK-Ripper.exe' -DestinationPath 'PAK-Ripper-windows.zip'"
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: PAK-Ripper-windows.zip

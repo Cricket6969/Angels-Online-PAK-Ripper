@@ -175,7 +175,8 @@ class PakRipperGUI(tk.Tk):
                 self.q.put(("log", f"-Beginning of CFT: {footer.begin_cft} bytes"))
                 self.q.put(("log", f"-Compressed Size: {footer.size_compressed} bytes"))
                 self.q.put(("log", f"-Decompressed Size: {footer.size_decompressed} bytes"))
-                self.q.put(("log", f"-Total Files: {footer.total_files}"))
+                self.q.put(("log", f"-Number Of Files: {footer.number_of_files}"))
+                self.q.put(("log", f"-Footer Total Files: {footer.total_files}"))
                 self.q.put(("log", ""))
 
                 if self.stop_event.is_set():
@@ -190,7 +191,8 @@ class PakRipperGUI(tk.Tk):
                     self.q.put(("done", None))
                     return
                 self.q.put(("log", "Analyzing CFT..."))
-                entries = parse_cft_entries(cft, footer.total_files)
+                expected_files = footer.number_of_files if footer.number_of_files > 0 else 0
+                entries = parse_cft_entries(cft, expected_files, debug_dir=debug_dir if DEBUG else None)
                 self.q.put(("log", f"Analysis Complete ({len(entries)} entries parsed)"))
                 self.q.put(("log", ""))
                 if len(entries) == 0 and DEBUG:
@@ -199,6 +201,7 @@ class PakRipperGUI(tk.Tk):
                         info_lines = [
                             "PakRipper CFT analysis info",
                             f"CFTDecompressedSize: {len(cft)}",
+                            f"FooterNumberOfFiles: {footer.number_of_files}",
                             f"FooterTotalFiles: {footer.total_files}",
                             f"FooterBeginCFT: {footer.begin_cft}",
                             f"FooterSizeCompressed: {footer.size_compressed}",
@@ -211,6 +214,56 @@ class PakRipperGUI(tk.Tk):
                             errors="replace",
                         )
                         self.q.put(("log", f"Debug CFT dump saved to: {debug_dir}"))
+                    except Exception:
+                        pass
+                elif DEBUG:
+                    try:
+                        cur = f.tell()
+                        f.seek(0, os.SEEK_END)
+                        pak_size = f.tell()
+                        f.seek(cur, os.SEEK_SET)
+
+                        cft_end = footer.begin_cft + footer.size_compressed
+                        cft_in_range = cft_end <= pak_size
+
+                        debug_lines = [
+                            "PakRipper CFT entry diagnostics",
+                            f"PakSize: {pak_size}",
+                            f"BeginCFT: {footer.begin_cft}",
+                            f"CompressedCFTSize: {footer.size_compressed}",
+                            f"CFTCompressedEnd: {cft_end}",
+                            f"CFTCompressedInRange: {cft_in_range}",
+                        ]
+
+                        for entry in entries[:20]:
+                            offset_ok = 0 <= entry.file_offset < pak_size
+                            if entry.size_compressed > 0:
+                                range_ok = entry.file_offset + entry.size_compressed <= pak_size
+                            else:
+                                range_ok = entry.file_offset + entry.size_decompressed <= pak_size
+                            debug_lines.extend(
+                                [
+                                    f"Entry #{entry.entry_index}",
+                                    f"  Signature: {entry.signature.hex().upper()}",
+                                    f"  NameLen: {entry.fname_len}",
+                                    f"  Name: {entry.filename}",
+                                    f"  HeaderBytes[0:48]: {_hex_preview(entry.header_bytes, 48)}",
+                                    f"  CandidateU16: {entry.candidate_u16}",
+                                    f"  CandidateU32: {entry.candidate_u32}",
+                                    f"  CandidateU64: {entry.candidate_u64}",
+                                    f"  ChosenOffset: {entry.file_offset}",
+                                    f"  ChosenSizeCompressed: {entry.size_compressed}",
+                                    f"  ChosenSizeDecompressed: {entry.size_decompressed}",
+                                    f"  OffsetInRange: {offset_ok}",
+                                    f"  DataRangeInRange: {range_ok}",
+                                ]
+                            )
+
+                        (debug_dir / "cft_entries_validation.txt").write_text(
+                            "\n".join(debug_lines) + "\n",
+                            encoding="utf-8",
+                            errors="replace",
+                        )
                     except Exception:
                         pass
 

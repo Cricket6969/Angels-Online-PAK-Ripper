@@ -1,5 +1,6 @@
 import os
 import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from pak_modules.pak_cft import SIG_CEN_OD, SIG_CEN_PK, decompress_cft, parse_central_directory
 from pak_modules.pak_footer import decipher_footer_bytes, parse_footer, read_last_22_bytes
@@ -109,7 +110,13 @@ def extract_one_entry(f, entry: dict, cft_sig: bytes, out_root: str) -> tuple[bo
     return False, f"unknown method {method} (wrote .raw)"
 
 
-def extract_pak(pak_path: str, output_base: str, progress_cb=None, log_cb=None) -> dict:
+def _extract_entry_worker(pak_path: str, entry: dict, cft_sig: bytes, out_root: str) -> tuple[str, bool, str]:
+    with open(pak_path, "rb") as f:
+        ok, msg = extract_one_entry(f, entry, cft_sig, out_root)
+    return entry["name"], ok, msg
+
+
+def extract_pak(pak_path: str, output_base: str, progress_cb=None, log_cb=None, threads: int = 1) -> dict:
     pak_name = os.path.splitext(os.path.basename(pak_path))[0]
     out_root = os.path.join(output_base, pak_name)
     os.makedirs(out_root, exist_ok=True)
@@ -138,18 +145,39 @@ def extract_pak(pak_path: str, output_base: str, progress_cb=None, log_cb=None) 
         sig_txt = "PK0102" if cft_info["sig"] == SIG_CEN_PK else "OD0102"
         log_cb(f"[INFO] {pak_name}: CFT entries={total}, sig={sig_txt}, BeginCFT={footer['begin_cft']}")
 
-    with open(pak_path, "rb") as f:
-        for i, e in enumerate(entries, start=1):
-            if progress_cb:
-                progress_cb(i, total, pak_name, e["name"])
+    threads = max(1, int(threads or 1))
 
-            ok, msg = extract_one_entry(f, e, cft_info["sig"], out_root)
-            if ok:
-                ok_count += 1
-            else:
-                fail_count += 1
-                if log_cb:
-                    log_cb(f"[FAIL] {pak_name}: {e['name']} -> {msg}")
+    if threads == 1 or total <= 1:
+        with open(pak_path, "rb") as f:
+            for i, e in enumerate(entries, start=1):
+                if progress_cb:
+                    progress_cb(i, total, pak_name, e["name"])
+
+                ok, msg = extract_one_entry(f, e, cft_info["sig"], out_root)
+                if ok:
+                    ok_count += 1
+                else:
+                    fail_count += 1
+                    if log_cb:
+                        log_cb(f"[FAIL] {pak_name}: {e['name']} -> {msg}")
+    else:
+        completed = 0
+        with ThreadPoolExecutor(max_workers=threads) as executor:
+            futures = [
+                executor.submit(_extract_entry_worker, pak_path, e, cft_info["sig"], out_root)
+                for e in entries
+            ]
+            for future in as_completed(futures):
+                name, ok, msg = future.result()
+                completed += 1
+                if progress_cb:
+                    progress_cb(completed, total, pak_name, name)
+                if ok:
+                    ok_count += 1
+                else:
+                    fail_count += 1
+                    if log_cb:
+                        log_cb(f"[FAIL] {pak_name}: {name} -> {msg}")
 
     return {
         "pak": pak_path,

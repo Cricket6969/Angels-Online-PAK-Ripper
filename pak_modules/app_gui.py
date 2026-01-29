@@ -50,6 +50,31 @@ class App(tk.Tk):
         self.extract_button = ttk.Button(mid, text="Extract", command=self.run_extract)
         self.extract_button.pack(side="left", padx=(8, 0))
 
+        threading_row = ttk.Frame(self)
+        threading_row.pack(fill="x", padx=pad, pady=(pad, 0))
+        self.use_threads = tk.BooleanVar(value=True)
+        self.thread_count = tk.StringVar()
+        default_threads = max(1, (os.cpu_count() or 1) - 4)
+        self.thread_count.set(str(default_threads))
+
+        self.thread_toggle = ttk.Checkbutton(
+            threading_row,
+            text="Enable multithreading",
+            variable=self.use_threads,
+            command=self._toggle_thread_controls,
+        )
+        self.thread_toggle.pack(side="left")
+        ttk.Label(threading_row, text="Threads:").pack(side="left", padx=(12, 4))
+        self.thread_spin = ttk.Spinbox(
+            threading_row,
+            from_=1,
+            to=max(1, os.cpu_count() or 1),
+            textvariable=self.thread_count,
+            width=6,
+        )
+        self.thread_spin.pack(side="left")
+        self._toggle_thread_controls()
+
         prog = ttk.Frame(self)
         prog.pack(fill="x", padx=pad, pady=(pad, 0))
         self.progress = ttk.Progressbar(prog, mode="determinate")
@@ -125,6 +150,21 @@ class App(tk.Tk):
                 messagebox.showinfo("Info", item[1])
         self.after(100, self._process_queue)
 
+    def _toggle_thread_controls(self):
+        state = "normal" if self.use_threads.get() else "disabled"
+        if self.thread_spin:
+            self.thread_spin.config(state=state)
+
+    def _get_thread_count(self) -> int:
+        if not self.use_threads.get():
+            return 1
+        try:
+            value = int(self.thread_count.get())
+        except ValueError:
+            value = max(1, (os.cpu_count() or 1) - 4)
+            self.thread_count.set(str(value))
+        return max(1, value)
+
     def run_extract(self):
         path = self.path_entry.get().strip()
         if not path:
@@ -145,9 +185,17 @@ class App(tk.Tk):
             try:
                 self._enqueue_log("========================================")
                 self._enqueue_log(f"Output: {out_base}")
+                threads = self._get_thread_count()
+                self._enqueue_log(f"[INFO] Threads: {threads}")
                 if self.mode.get() == "file":
                     self._enqueue_log(f"[START] {path}")
-                    rep = extract_pak(path, out_base, progress_cb=self._progress_cb, log_cb=self._enqueue_log)
+                    rep = extract_pak(
+                        path,
+                        out_base,
+                        progress_cb=self._progress_cb,
+                        log_cb=self._enqueue_log,
+                        threads=threads,
+                    )
                     self._enqueue_log(
                         f"[DONE] entries={rep['entries']} ok={rep['ok']} failed={rep['failed']}"
                     )
@@ -167,7 +215,13 @@ class App(tk.Tk):
                     for idx, pak in enumerate(pak_files, start=1):
                         self._enqueue_log("")
                         self._enqueue_log(f"[PAK {idx}/{len(pak_files)}] {pak}")
-                        rep = extract_pak(pak, out_base, progress_cb=self._progress_cb, log_cb=self._enqueue_log)
+                        rep = extract_pak(
+                            pak,
+                            out_base,
+                            progress_cb=self._progress_cb,
+                            log_cb=self._enqueue_log,
+                            threads=threads,
+                        )
                         self._enqueue_log(
                             f"[DONE] entries={rep['entries']} ok={rep['ok']} failed={rep['failed']}"
                         )

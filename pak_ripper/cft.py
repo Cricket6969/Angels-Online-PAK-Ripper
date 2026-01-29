@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+import os
+import struct
+from pathlib import Path
+import zlib
+
+from .debug_utils import DEBUG, _debug_dump, _hex_preview
+from .types import Entry, Footer
+
+
+def decipher_footer(data: bytearray) -> None:
+    """XOR decode bytes 4..21 with key 0xB1, increment by 3 each byte."""
+    key = 0xB1
+    for i in range(4, 22):
+        data[i] ^= key
+        key = (key + 3) & 0xFF
+
+
+def parse_footer(f) -> Footer:
+    f.seek(-22, os.SEEK_END)
+    raw = bytearray(f.read(22))
+    if len(raw) != 22:
+        raise ValueError("File too small to contain a valid footer.")
+
+    decipher_footer(raw)
+
+    sig = raw[0:4].hex().upper()
+
+    # Little-endian, matching the C# BinaryReader reads:
+    # Int32 SizeCompressed, Int16 NumberOfFiles, Int16 TotalFiles,
+    # Int32 SizeDecompressed, Int32 BeginCFT, then 2 bytes unused.
+    size_comp = struct.unpack_from("<I", raw, 4)[0]
+    num_files = struct.unpack_from("<H", raw, 8)[0]
+    total_files = struct.unpack_from("<H", raw, 10)[0]
+    size_decomp = struct.unpack_from("<I", raw, 12)[0]
+    begin_cft = struct.unpack_from("<I", raw, 16)[0]
+
+    return Footer(
+        signature=sig,
+        size_compressed=size_comp,
+        number_of_files=num_files,
+        total_files=total_files,
+        size_decompressed=size_decomp,
+        begin_cft=begin_cft,
+    )
+
+
+def try_deflate_decompress(
+    buf: bytes,
+    expected_size: int,
+    *,
+    label: str = "",
+    debug_bytes: bytes | None = None,
+) -> bytes:
+    """Try raw DEFLATE then zlib-wrapped DEFLATE. Adds optional debug context."""
+    errors: list[str] = []
+    for wbits in (-zlib.MAX_WBITS, zlib.MAX_WBITS):
+        try:
+            d = zlib.decompressobj(wbits)
+            out = d.decompress(buf, expected_size)
+            out += d.flush()
+            if expected_size and len(out) >= expected_size:
+                return out[:expected_size]
+            if d.eof and len(out) > 0:
+                return out
+        except zlib.error as e:
+            mode = "raw(-15)" if wbits < 0 else "zlib(+15)"
+            errors.append(f"{mode}: {e}")
+            continue
+
+    ctx = f" ({label})" if label else ""
+    preview = ""
+    if debug_bytes:
+        preview = f" FirstBytes[0:32]=[{_hex_preview(debug_bytes)}]"
+    raise ValueError("Failed to deflate-decompress data (raw/zlib attempts)" + ctx + ". " + "; ".join(errors) + preview)
+
+
+def read_cft(f, footer: Footer, *, pak_path: Path | None = None) -> bytes:
+    """Read and inflate the compressed Central File Table."""
+    # PakRipper uses BeginCFT + 6
+    base = footer.begin_cft
+
+    # Read a little before/after so we can try multiple start offsets if needed.
+    f.seek(base, os.SEEK_SET)
+    f.read(min(footer.size_compressed + 512, 1024))
+
+    # We will try deflate stream starts at +6 (PakRipper), and also a couple of nearby variants.
+    # If +6 works, great. If not, the debug error will show which modes failed and byte previews.
+    start_offsets = [6, 4, 0, 8]
+
+    last_err: Exception | None = None
+    for so in start_offsets:
+        try:
+            f.seek(base + so, os.SEEK_SET)
+            comp = f.read(footer.size_compressed + 256)
+            if not comp:
+                continue
+
+            # Capture first bytes at this presumed deflate start for debug messaging
+            first = comp[:64]
+            return try_deflate_decompress(
+                comp,
+                footer.size_decompressed,
+                label=f"CFT@BeginCFT+{so}",
+                debug_bytes=first,
+            )
+        except Exception as e:
+            last_err = e
+            continue
+
+    # Optional dump for debugging
+    if DEBUG and pak_path:
+        dump_path = pak_path.with_suffix(pak_path.suffix + ".cft_head.bin")
+        try:
+            _debug_dump(f, dump_path, base, n=2048)
+        except Exception:
+            pass
+
+    raise ValueError(f"Could not decompress CFT. Last error: {last_err}")
+
+
+def _sanitize_relpath(name: str) -> str | None:
+    name = name.replace("\x00", "").strip()
+    name = name.replace("/", "\\")
+
+    p = Path(name)
+    if p.is_absolute():
+        return None
+
+    parts: list[str] = []
+    for part in p.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        parts.append(part)
+
+    if not parts:
+        return None
+
+    return os.path.join(*parts)
+
+
+def parse_cft_entries(cft: bytes, total_files: int) -> list[Entry]:
+    entries: list[Entry] = []
+    off = 0
+
+    for _ in range(total_files):
+        if off + 46 > len(cft):
+            break
+
+        sig = cft[off:off + 4]
+        off += 4
+
+        # ZIP central directory entry layout (after 4-byte signature):
+        # <HHHHHHIIIHHHHHII
+        (
+            ver_made, ver_need, flags, method, mtime, mdate,
+            crc32, size_comp, size_decomp,
+            fname_len, extra_len, comment_len,
+            disk_start, int_attr, ext_attr, file_offset
+        ) = struct.unpack_from("<HHHHHHIIIHHHHHII", cft, off)
+        off += 42
+
+        if off + fname_len + extra_len + comment_len > len(cft):
+            break
+
+        fname_bytes = cft[off:off + fname_len]
+        off += fname_len
+        off += extra_len
+        off += comment_len
+
+        filename = fname_bytes.decode("ascii", errors="replace")
+        filename = filename.replace("?", "U").replace("\x00", "").strip()
+
+        is_dir = (size_decomp == 0) or filename.endswith("/") or filename.endswith("\\")
+        safe_rel = _sanitize_relpath(filename)
+
+        entries.append(Entry(
+            signature=sig,
+            version_made_by=ver_made,
+            version_needed=ver_need,
+            flags=flags,
+            compression_method=method,
+            mod_time=mtime,
+            mod_date=mdate,
+            crc32=crc32,
+            size_compressed=size_comp,
+            size_decompressed=size_decomp,
+            fname_len=fname_len,
+            extra_len=extra_len,
+            comment_len=comment_len,
+            disk_start=disk_start,
+            int_attr=int_attr,
+            ext_attr=ext_attr,
+            file_offset=file_offset,
+            filename=safe_rel or filename,
+            is_dir=is_dir,
+        ))
+
+    return entries

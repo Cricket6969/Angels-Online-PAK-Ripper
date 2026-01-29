@@ -5,7 +5,7 @@ import struct
 from pathlib import Path
 import zlib
 
-from .debug_utils import DEBUG, _debug_dump, _hex_preview
+from .debug_utils import DEBUG, _debug_dump, _debug_write_bytes, _hex_preview
 from .types import Entry, Footer
 
 
@@ -17,13 +17,15 @@ def decipher_footer(data: bytearray) -> None:
         key = (key + 3) & 0xFF
 
 
-def parse_footer(f) -> Footer:
+def parse_footer(f, *, debug_dir: Path | None = None) -> Footer:
     f.seek(-22, os.SEEK_END)
     raw = bytearray(f.read(22))
     if len(raw) != 22:
         raise ValueError("File too small to contain a valid footer.")
 
+    raw_copy = bytes(raw)
     decipher_footer(raw)
+    decoded = bytes(raw)
 
     sig = raw[0:4].hex().upper()
 
@@ -36,7 +38,7 @@ def parse_footer(f) -> Footer:
     size_decomp = struct.unpack_from("<I", raw, 12)[0]
     begin_cft = struct.unpack_from("<I", raw, 16)[0]
 
-    return Footer(
+    footer = Footer(
         signature=sig,
         size_compressed=size_comp,
         number_of_files=num_files,
@@ -44,6 +46,26 @@ def parse_footer(f) -> Footer:
         size_decompressed=size_decomp,
         begin_cft=begin_cft,
     )
+    if debug_dir is not None and DEBUG:
+        try:
+            _debug_write_bytes(raw_copy, debug_dir / "footer_raw.bin")
+            _debug_write_bytes(decoded, debug_dir / "footer_decoded.bin")
+            info_lines = [
+                "PakRipper footer info",
+                f"Signature: {footer.signature}",
+                f"SizeCompressed: {footer.size_compressed}",
+                f"NumberOfFiles: {footer.number_of_files}",
+                f"TotalFiles: {footer.total_files}",
+                f"SizeDecompressed: {footer.size_decompressed}",
+                f"BeginCFT: {footer.begin_cft}",
+                f"RawFooterBytes[0:22]: {_hex_preview(raw_copy, 22)}",
+                f"DecodedFooterBytes[0:22]: {_hex_preview(decoded, 22)}",
+            ]
+            (debug_dir / "footer.info.txt").write_text("\n".join(info_lines) + "\n", encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    return footer
 
 
 def try_deflate_decompress(

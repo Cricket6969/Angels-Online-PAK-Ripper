@@ -26,7 +26,12 @@ class App(tk.Tk):
         self.mode = tk.StringVar(value="file")
         self._work_queue = queue.Queue()
         self._worker_thread = None
+        self._run_event = threading.Event()
+        self._stop_event = threading.Event()
         self.extract_button = None
+        self.pause_button = None
+        self.resume_button = None
+        self.stop_button = None
         self._build_ui()
         self.after(100, self._process_queue)
 
@@ -49,6 +54,12 @@ class App(tk.Tk):
         ttk.Button(mid, text="Select…", command=self.select_path).pack(side="left", padx=(8, 0))
         self.extract_button = ttk.Button(mid, text="Extract", command=self.run_extract)
         self.extract_button.pack(side="left", padx=(8, 0))
+        self.pause_button = ttk.Button(mid, text="Pause", command=self.pause_extract, state="disabled")
+        self.pause_button.pack(side="left", padx=(8, 0))
+        self.resume_button = ttk.Button(mid, text="Resume", command=self.resume_extract, state="disabled")
+        self.resume_button.pack(side="left", padx=(8, 0))
+        self.stop_button = ttk.Button(mid, text="Stop", command=self.stop_extract, state="disabled")
+        self.stop_button.pack(side="left", padx=(8, 0))
 
         threading_row = ttk.Frame(self)
         threading_row.pack(fill="x", padx=pad, pady=(pad, 0))
@@ -138,17 +149,28 @@ class App(tk.Tk):
             elif kind == "done":
                 self.prog_label.config(text="Done")
                 self.progress["value"] = 0
-                if self.extract_button:
-                    self.extract_button.config(state="normal")
+                self._set_run_state(running=False, paused=False)
             elif kind == "error":
-                if self.extract_button:
-                    self.extract_button.config(state="normal")
+                self._set_run_state(running=False, paused=False)
                 messagebox.showerror("Error", item[1])
             elif kind == "info":
-                if self.extract_button:
-                    self.extract_button.config(state="normal")
+                self._set_run_state(running=False, paused=False)
                 messagebox.showinfo("Info", item[1])
+            elif kind == "stopped":
+                self.prog_label.config(text="Stopped")
+                self.progress["value"] = 0
+                self._set_run_state(running=False, paused=False)
         self.after(100, self._process_queue)
+
+    def _set_run_state(self, running: bool, paused: bool):
+        if self.extract_button:
+            self.extract_button.config(state="disabled" if running else "normal")
+        if self.pause_button:
+            self.pause_button.config(state="normal" if running and not paused else "disabled")
+        if self.resume_button:
+            self.resume_button.config(state="normal" if running and paused else "disabled")
+        if self.stop_button:
+            self.stop_button.config(state="normal" if running else "disabled")
 
     def _toggle_thread_controls(self):
         state = "normal" if self.use_threads.get() else "disabled"
@@ -165,6 +187,26 @@ class App(tk.Tk):
             self.thread_count.set(str(value))
         return max(1, value)
 
+    def pause_extract(self):
+        if self._worker_thread and self._worker_thread.is_alive():
+            self._run_event.clear()
+            self._set_run_state(running=True, paused=True)
+            self._append_log("[INFO] Paused extraction.")
+
+    def resume_extract(self):
+        if self._worker_thread and self._worker_thread.is_alive():
+            self._run_event.set()
+            self._set_run_state(running=True, paused=False)
+            self._append_log("[INFO] Resumed extraction.")
+
+    def stop_extract(self):
+        if self._worker_thread and self._worker_thread.is_alive():
+            self._stop_event.set()
+            self._run_event.set()
+            if self.stop_button:
+                self.stop_button.config(state="disabled")
+            self._append_log("[INFO] Stop requested.")
+
     def run_extract(self):
         path = self.path_entry.get().strip()
         if not path:
@@ -179,7 +221,9 @@ class App(tk.Tk):
 
         self.progress["value"] = 0
         self.prog_label.config(text="")
-        self.extract_button.config(state="disabled")
+        self._stop_event.clear()
+        self._run_event.set()
+        self._set_run_state(running=True, paused=False)
 
         def worker():
             try:
@@ -195,11 +239,16 @@ class App(tk.Tk):
                         progress_cb=self._progress_cb,
                         log_cb=self._enqueue_log,
                         threads=threads,
+                        run_event=self._run_event,
+                        stop_event=self._stop_event,
                     )
-                    self._enqueue_log(
-                        f"[DONE] entries={rep['entries']} ok={rep['ok']} failed={rep['failed']}"
-                    )
-                    self._enqueue_log(f"       output: {rep['output']}")
+                    if rep.get("stopped"):
+                        self._enqueue_log("[STOPPED] Extraction halted by user.")
+                    else:
+                        self._enqueue_log(
+                            f"[DONE] entries={rep['entries']} ok={rep['ok']} failed={rep['failed']}"
+                        )
+                        self._enqueue_log(f"       output: {rep['output']}")
                 else:
                     pak_files = [
                         os.path.join(path, n) for n in sorted(os.listdir(path))
@@ -213,6 +262,8 @@ class App(tk.Tk):
                     self._enqueue_log(f"[INFO] Found {len(pak_files)} PAK(s).")
 
                     for idx, pak in enumerate(pak_files, start=1):
+                        if self._stop_event.is_set():
+                            break
                         self._enqueue_log("")
                         self._enqueue_log(f"[PAK {idx}/{len(pak_files)}] {pak}")
                         rep = extract_pak(
@@ -221,12 +272,22 @@ class App(tk.Tk):
                             progress_cb=self._progress_cb,
                             log_cb=self._enqueue_log,
                             threads=threads,
+                            run_event=self._run_event,
+                            stop_event=self._stop_event,
                         )
-                        self._enqueue_log(
-                            f"[DONE] entries={rep['entries']} ok={rep['ok']} failed={rep['failed']}"
-                        )
-                        self._enqueue_log(f"       output: {rep['output']}")
-                self._work_queue.put(("done",))
+                        if rep.get("stopped"):
+                            self._enqueue_log("[STOPPED] Extraction halted by user.")
+                        else:
+                            self._enqueue_log(
+                                f"[DONE] entries={rep['entries']} ok={rep['ok']} failed={rep['failed']}"
+                            )
+                            self._enqueue_log(f"       output: {rep['output']}")
+                        if rep.get("stopped"):
+                            break
+                if self._stop_event.is_set():
+                    self._work_queue.put(("stopped",))
+                else:
+                    self._work_queue.put(("done",))
             except Exception as e:
                 self._work_queue.put(("error", f"{type(e).__name__}: {e}"))
 

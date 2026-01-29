@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -34,3 +34,8 @@ class Entry:
     file_offset: int
     filename: str
     is_dir: bool
+    header_bytes: bytes = b""
+    candidate_u16: list[int] = field(default_factory=list)
+    candidate_u32: list[int] = field(default_factory=list)
+    candidate_u64: list[int] = field(default_factory=list)
+    entry_index: int = 0

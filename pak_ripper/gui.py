@@ -9,6 +9,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from .cft import _sanitize_relpath, parse_cft_entries, parse_footer, read_cft
+from .debug_utils import DEBUG, _debug_write_bytes, _hex_preview
 from .extract import deflate_stream_to_file
 
 
@@ -165,7 +166,8 @@ class PakRipperGUI(tk.Tk):
                 if self.stop_event.is_set():
                     self.q.put(("done", None))
                     return
-                footer = parse_footer(f)
+                debug_dir = out_root / "_debug"
+                footer = parse_footer(f, debug_dir=debug_dir if DEBUG else None)
 
                 self.q.put(("log", f"Footer Signature: {footer.signature}"))
                 self.q.put(("log", ""))
@@ -191,6 +193,26 @@ class PakRipperGUI(tk.Tk):
                 entries = parse_cft_entries(cft, footer.total_files)
                 self.q.put(("log", f"Analysis Complete ({len(entries)} entries parsed)"))
                 self.q.put(("log", ""))
+                if len(entries) == 0 and DEBUG:
+                    try:
+                        _debug_write_bytes(cft, debug_dir / "cft_decompressed.bin")
+                        info_lines = [
+                            "PakRipper CFT analysis info",
+                            f"CFTDecompressedSize: {len(cft)}",
+                            f"FooterTotalFiles: {footer.total_files}",
+                            f"FooterBeginCFT: {footer.begin_cft}",
+                            f"FooterSizeCompressed: {footer.size_compressed}",
+                            f"FooterSizeDecompressed: {footer.size_decompressed}",
+                            f"CFTBytes[0:64]: {_hex_preview(cft, 64)}",
+                        ]
+                        (debug_dir / "cft_decompressed.info.txt").write_text(
+                            "\n".join(info_lines) + "\n",
+                            encoding="utf-8",
+                            errors="replace",
+                        )
+                        self.q.put(("log", f"Debug CFT dump saved to: {debug_dir}"))
+                    except Exception:
+                        pass
 
                 extract_entries: list[tuple[object, str]] = []
                 total_expected_bytes = 0
@@ -219,8 +241,6 @@ class PakRipperGUI(tk.Tk):
                 extracted = 0
                 failed = 0
                 total_written = 0
-
-                debug_dir = out_root / "_debug"
 
                 for i, (e, safe_rel) in enumerate(extract_entries):
                     if self.stop_event.is_set():

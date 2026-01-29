@@ -24,3 +24,12 @@ def _debug_dump(f, dump_path: Path, pos: int, n: int = 256) -> bytes:
         return data
     finally:
         f.seek(cur, os.SEEK_SET)
+
+
+def _debug_write_bytes(data: bytes, dump_path: Path) -> None:
+    """Write bytes to dump_path if debug is enabled."""
+    if not DEBUG:
+        return
+    dump_path.parent.mkdir(parents=True, exist_ok=True)
+    with dump_path.open("wb") as out:
+        out.write(data)

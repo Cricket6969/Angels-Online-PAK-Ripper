@@ -11,8 +11,8 @@ from pak_modules.pak_extract import extract_pak
 
 
 def script_output_dir() -> str:
-    base = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(base, "extracted")
+    base = os.path.dirname(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+    return os.path.join(base, "Output")
 
 
 class App(tk.Tk):

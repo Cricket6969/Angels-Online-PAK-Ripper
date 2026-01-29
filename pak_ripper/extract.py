@@ -31,6 +31,7 @@ def deflate_stream_to_file(
     *,
     context_label: str = "",
     debug_dir: Path | None = None,
+    debug_meta: dict[str, object] | None = None,
 ):
     """Inflate from current file position until deflate stream EOF.
 
@@ -113,11 +114,31 @@ def deflate_stream_to_file(
     if debug_dir is not None:
         try:
             dump_name = out_path.name + f".off_{start_pos:010d}.bin"
-            first_bytes = _debug_dump(f, debug_dir / dump_name, start_pos, n=256)
+            first_bytes = _debug_dump(f, debug_dir / dump_name, start_pos, n=2048)
         except Exception:
             pass
 
     preview = f" FirstBytes[0:32]=[{_hex_preview(first_bytes)}]" if first_bytes else ""
     label = f" ({context_label})" if context_label else ""
     rec = f" RecoveredSkip={recovered}" if recovered is not None else ""
+    if debug_dir is not None:
+        try:
+            info_name = out_path.name + f".off_{start_pos:010d}.info.txt"
+            info_lines = [
+                "PakRipper extraction failure info",
+                f"Context: {context_label}",
+                f"StartOffset: {start_pos}",
+                f"ExpectedOutput: {expected_out}",
+                f"RecoveredSkip: {recovered}",
+                f"Errors: {'; '.join(errors)}",
+            ]
+            if first_bytes:
+                info_lines.append(f"FirstBytes[0:64]: {_hex_preview(first_bytes, 64)}")
+            if debug_meta:
+                info_lines.append("EntryMetadata:")
+                for key in sorted(debug_meta.keys()):
+                    info_lines.append(f"  {key}: {debug_meta[key]}")
+            (debug_dir / info_name).write_text("\n".join(info_lines) + "\n", encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     raise RuntimeError("Failed to inflate stream" + label + ". " + "; ".join(errors) + preview + rec)

@@ -264,6 +264,17 @@ class PakRipperGUI(tk.Tk):
                             stop_flag=self.stop_event,
                             context_label=f"file#{i} off={e.file_offset} size={e.size_decompressed}",
                             debug_dir=debug_dir,
+                            debug_meta={
+                                "filename": e.filename,
+                                "safe_relpath": safe_rel,
+                                "file_index": i,
+                                "file_offset": e.file_offset,
+                                "compressed_size": e.size_compressed,
+                                "decompressed_size": e.size_decompressed,
+                                "compression_method": e.compression_method,
+                                "flags": e.flags,
+                                "crc32": f"0x{e.crc32:08X}",
+                            },
                         )
                         extracted += 1
                         self.q.put(("pbar2_val", extracted))
@@ -289,7 +300,7 @@ class PakRipperGUI(tk.Tk):
                 else:
                     self.q.put(("log", f"Extraction Complete! ({extracted} files written, {failed} failed)"))
                 if failed > 0:
-                    self.q.put(("log", f"Debug dumps (first 256 bytes at failure offsets) saved to: {debug_dir}"))
+                    self.q.put(("log", f"Debug dumps (first 2048 bytes + info) saved to: {debug_dir}"))
 
                 self.q.put(("done", None))
 

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -251,9 +252,14 @@ class PakRipperGUI(tk.Tk):
             self.q.put(("error", str(ex)))
 
     def process_queue(self):
+        start = time.perf_counter()
+        processed = 0
+        max_items = 200
+        max_seconds = 0.03
         try:
-            while True:
+            while processed < max_items and (time.perf_counter() - start) < max_seconds:
                 msg, payload = self.q.get_nowait()
+                processed += 1
 
                 if msg == "log":
                     self.log_line(payload)
@@ -274,4 +280,7 @@ class PakRipperGUI(tk.Tk):
         except queue.Empty:
             pass
 
-        self.after(80, self.process_queue)
+        if not self.q.empty():
+            self.after(10, self.process_queue)
+        else:
+            self.after(80, self.process_queue)

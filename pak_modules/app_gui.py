@@ -1,4 +1,6 @@
 import os
+import queue
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -22,7 +24,11 @@ class App(tk.Tk):
         self.geometry("900x560")
 
         self.mode = tk.StringVar(value="file")
+        self._work_queue = queue.Queue()
+        self._worker_thread = None
+        self.extract_button = None
         self._build_ui()
+        self.after(100, self._process_queue)
 
     def _build_ui(self):
         pad = 10
@@ -41,14 +47,19 @@ class App(tk.Tk):
         self.path_entry.pack(side="left", fill="x", expand=True)
 
         ttk.Button(mid, text="Select…", command=self.select_path).pack(side="left", padx=(8, 0))
-        ttk.Button(mid, text="Extract", command=self.run_extract).pack(side="left", padx=(8, 0))
+        self.extract_button = ttk.Button(mid, text="Extract", command=self.run_extract)
+        self.extract_button.pack(side="left", padx=(8, 0))
 
         prog = ttk.Frame(self)
         prog.pack(fill="x", padx=pad, pady=(pad, 0))
         self.progress = ttk.Progressbar(prog, mode="determinate")
         self.progress.pack(side="left", fill="x", expand=True)
-        self.prog_label = ttk.Label(prog, text="")
-        self.prog_label.pack(side="left", padx=(10, 0))
+
+        prog_row = ttk.Frame(self)
+        prog_row.pack(fill="x", padx=pad, pady=(6, 0))
+        ttk.Label(prog_row, text="Current file:").pack(side="left")
+        self.prog_label = ttk.Label(prog_row, text="")
+        self.prog_label.pack(side="left", padx=(6, 0), fill="x", expand=True)
 
         ttk.Label(self, text="Log:").pack(anchor="w", padx=pad, pady=(pad, 0))
 
@@ -79,11 +90,40 @@ class App(tk.Tk):
             self.path_entry.insert(0, path)
 
     def _progress_cb(self, done: int, total: int, pak_name: str, inner_name: str):
-        self.progress["maximum"] = max(1, total)
-        self.progress["value"] = done
-        short_inner = inner_name if len(inner_name) <= 60 else ("..." + inner_name[-57:])
-        self.prog_label.config(text=f"{pak_name}: {done}/{total}  {short_inner}")
-        self.update_idletasks()
+        self._work_queue.put(("progress", done, total, pak_name, inner_name))
+
+    def _enqueue_log(self, msg: str):
+        self._work_queue.put(("log", msg))
+
+    def _process_queue(self):
+        while True:
+            try:
+                item = self._work_queue.get_nowait()
+            except queue.Empty:
+                break
+            kind = item[0]
+            if kind == "log":
+                self._append_log(item[1])
+            elif kind == "progress":
+                _, done, total, pak_name, inner_name = item
+                self.progress["maximum"] = max(1, total)
+                self.progress["value"] = done
+                short_inner = inner_name if len(inner_name) <= 60 else ("..." + inner_name[-57:])
+                self.prog_label.config(text=f"{pak_name}: {done}/{total}  {short_inner}")
+            elif kind == "done":
+                self.prog_label.config(text="Done")
+                self.progress["value"] = 0
+                if self.extract_button:
+                    self.extract_button.config(state="normal")
+            elif kind == "error":
+                if self.extract_button:
+                    self.extract_button.config(state="normal")
+                messagebox.showerror("Error", item[1])
+            elif kind == "info":
+                if self.extract_button:
+                    self.extract_button.config(state="normal")
+                messagebox.showinfo("Info", item[1])
+        self.after(100, self._process_queue)
 
     def run_extract(self):
         path = self.path_entry.get().strip()
@@ -97,36 +137,44 @@ class App(tk.Tk):
         out_base = script_output_dir()
         os.makedirs(out_base, exist_ok=True)
 
-        self._append_log("========================================")
-        self._append_log(f"Output: {out_base}")
+        self.progress["value"] = 0
+        self.prog_label.config(text="")
+        self.extract_button.config(state="disabled")
 
-        try:
-            if self.mode.get() == "file":
-                self._append_log(f"[START] {path}")
-                rep = extract_pak(path, out_base, progress_cb=self._progress_cb, log_cb=self._append_log)
-                self._append_log(f"[DONE] entries={rep['entries']} ok={rep['ok']} failed={rep['failed']}")
-                self._append_log(f"       output: {rep['output']}")
-                self.prog_label.config(text="Done")
-            else:
-                pak_files = [
-                    os.path.join(path, n) for n in sorted(os.listdir(path))
-                    if n.lower().endswith(".pak")
-                ]
-                if not pak_files:
-                    messagebox.showinfo("No PAKs", "No .pak files found in that folder.")
-                    return
+        def worker():
+            try:
+                self._enqueue_log("========================================")
+                self._enqueue_log(f"Output: {out_base}")
+                if self.mode.get() == "file":
+                    self._enqueue_log(f"[START] {path}")
+                    rep = extract_pak(path, out_base, progress_cb=self._progress_cb, log_cb=self._enqueue_log)
+                    self._enqueue_log(
+                        f"[DONE] entries={rep['entries']} ok={rep['ok']} failed={rep['failed']}"
+                    )
+                    self._enqueue_log(f"       output: {rep['output']}")
+                else:
+                    pak_files = [
+                        os.path.join(path, n) for n in sorted(os.listdir(path))
+                        if n.lower().endswith(".pak")
+                    ]
+                    if not pak_files:
+                        self._work_queue.put(("info", "No .pak files found in that folder."))
+                        return
 
-                self._append_log(f"[START] Folder: {path}")
-                self._append_log(f"[INFO] Found {len(pak_files)} PAK(s).")
+                    self._enqueue_log(f"[START] Folder: {path}")
+                    self._enqueue_log(f"[INFO] Found {len(pak_files)} PAK(s).")
 
-                for idx, pak in enumerate(pak_files, start=1):
-                    self._append_log("")
-                    self._append_log(f"[PAK {idx}/{len(pak_files)}] {pak}")
-                    rep = extract_pak(pak, out_base, progress_cb=self._progress_cb, log_cb=self._append_log)
-                    self._append_log(f"[DONE] entries={rep['entries']} ok={rep['ok']} failed={rep['failed']}")
-                    self._append_log(f"       output: {rep['output']}")
+                    for idx, pak in enumerate(pak_files, start=1):
+                        self._enqueue_log("")
+                        self._enqueue_log(f"[PAK {idx}/{len(pak_files)}] {pak}")
+                        rep = extract_pak(pak, out_base, progress_cb=self._progress_cb, log_cb=self._enqueue_log)
+                        self._enqueue_log(
+                            f"[DONE] entries={rep['entries']} ok={rep['ok']} failed={rep['failed']}"
+                        )
+                        self._enqueue_log(f"       output: {rep['output']}")
+                self._work_queue.put(("done",))
+            except Exception as e:
+                self._work_queue.put(("error", f"{type(e).__name__}: {e}"))
 
-                self.prog_label.config(text="Done")
-
-        except Exception as e:
-            messagebox.showerror("Error", f"{type(e).__name__}: {e}")
+        self._worker_thread = threading.Thread(target=worker, daemon=True)
+        self._worker_thread.start()

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -116,6 +117,7 @@ class PakRipperGUI(tk.Tk):
 
     def stop_extract(self):
         self.stop_event.set()
+        self.stop_btn.configure(state="disabled")
         self.log_line("Stop requested...")
 
     def start_extract(self):
@@ -160,6 +162,9 @@ class PakRipperGUI(tk.Tk):
             out_root = Path(dest)
 
             with pak_path.open("rb") as f:
+                if self.stop_event.is_set():
+                    self.q.put(("done", None))
+                    return
                 footer = parse_footer(f)
 
                 self.q.put(("log", f"Footer Signature: {footer.signature}"))
@@ -171,52 +176,84 @@ class PakRipperGUI(tk.Tk):
                 self.q.put(("log", f"-Total Files: {footer.total_files}"))
                 self.q.put(("log", ""))
 
+                if self.stop_event.is_set():
+                    self.q.put(("done", None))
+                    return
                 self.q.put(("log", "Decompressing CFT..."))
                 cft = read_cft(f, footer, pak_path=pak_path)
                 self.q.put(("log", "Decompression Complete"))
                 self.q.put(("log", ""))
 
+                if self.stop_event.is_set():
+                    self.q.put(("done", None))
+                    return
                 self.q.put(("log", "Analyzing CFT..."))
                 entries = parse_cft_entries(cft, footer.total_files)
                 self.q.put(("log", f"Analysis Complete ({len(entries)} entries parsed)"))
                 self.q.put(("log", ""))
 
-                self.q.put(("pbar2_max", max(1, len(entries))))
+                extract_entries: list[tuple[object, str]] = []
+                total_expected_bytes = 0
+                for e in entries:
+                    if e.is_dir:
+                        safe_rel = _sanitize_relpath(e.filename)
+                        extract_entries.append((e, safe_rel or ""))
+                        continue
+                    if isinstance(e.filename, str) and e.filename.startswith("DU"):
+                        continue
+                    safe_rel = _sanitize_relpath(e.filename)
+                    if safe_rel:
+                        extract_entries.append((e, safe_rel))
+                        if e.size_decompressed and e.size_decompressed > 0:
+                            total_expected_bytes += e.size_decompressed
+                    else:
+                        extract_entries.append((e, ""))
+
+                total_files = sum(1 for e, safe_rel in extract_entries if safe_rel and not e.is_dir)
+
+                self.q.put(("pbar2_max", max(1, total_files)))
+                self.q.put(("pbar1_max", max(1, total_expected_bytes)))
+                self.q.put(("pbar1_val", 0))
                 self.q.put(("log", "Extracting Files"))
 
                 extracted = 0
                 failed = 0
+                total_written = 0
 
                 debug_dir = out_root / "_debug"
 
-                for i, e in enumerate(entries):
+                for i, (e, safe_rel) in enumerate(extract_entries):
                     if self.stop_event.is_set():
                         break
 
-                    self.q.put(("pbar2_val", i + 1))
-
-                    if (not e.is_dir) and isinstance(e.filename, str) and e.filename.startswith("DU"):
+                    if e.is_dir:
+                        if not safe_rel:
+                            self.q.put(("log", f"- Skipping unsafe path: {e.filename!r}"))
+                            continue
+                        out_path = out_root / safe_rel
+                        out_path.mkdir(parents=True, exist_ok=True)
                         continue
 
-                    safe_rel = _sanitize_relpath(e.filename)
                     if not safe_rel:
                         self.q.put(("log", f"- Skipping unsafe path: {e.filename!r}"))
                         continue
 
                     out_path = out_root / safe_rel
 
-                    if e.is_dir:
-                        out_path.mkdir(parents=True, exist_ok=True)
-                        continue
-
                     self.q.put(("log", f"- Extracting: {safe_rel}"))
 
                     f.seek(e.file_offset, os.SEEK_SET)
 
+                    last_written = 0
+
                     def progress_cb(written, expected):
+                        nonlocal last_written, total_written
                         if expected and expected > 0:
-                            self.q.put(("pbar1_max", expected))
-                            self.q.put(("pbar1_val", min(written, expected)))
+                            delta = max(0, written - last_written)
+                            if delta:
+                                total_written += delta
+                                last_written = written
+                                self.q.put(("pbar1_val", min(total_written, total_expected_bytes)))
 
                     try:
                         deflate_stream_to_file(
@@ -229,8 +266,17 @@ class PakRipperGUI(tk.Tk):
                             debug_dir=debug_dir,
                         )
                         extracted += 1
+                        self.q.put(("pbar2_val", extracted))
+                        if last_written and total_expected_bytes:
+                            self.q.put(("pbar1_val", min(total_written, total_expected_bytes)))
                     except Exception as file_ex:
                         failed += 1
+                        if e.size_decompressed and e.size_decompressed > 0:
+                            remaining = max(0, e.size_decompressed - last_written)
+                            if remaining:
+                                total_written += remaining
+                                self.q.put(("pbar1_val", min(total_written, total_expected_bytes)))
+                        self.q.put(("pbar2_val", extracted + failed))
                         # Log details and continue (PakRipper-style behavior)
                         self.q.put(("log", f"  ! Failed: {safe_rel}"))
                         self.q.put(("log", f"    Offset: {e.file_offset}  ExpectedOut: {e.size_decompressed}  Method: {e.compression_method}"))
@@ -251,9 +297,14 @@ class PakRipperGUI(tk.Tk):
             self.q.put(("error", str(ex)))
 
     def process_queue(self):
+        start = time.perf_counter()
+        processed = 0
+        max_items = 200
+        max_seconds = 0.03
         try:
-            while True:
+            while processed < max_items and (time.perf_counter() - start) < max_seconds:
                 msg, payload = self.q.get_nowait()
+                processed += 1
 
                 if msg == "log":
                     self.log_line(payload)
@@ -274,4 +325,7 @@ class PakRipperGUI(tk.Tk):
         except queue.Empty:
             pass
 
-        self.after(80, self.process_queue)
+        if not self.q.empty():
+            self.after(10, self.process_queue)
+        else:
+            self.after(80, self.process_queue)

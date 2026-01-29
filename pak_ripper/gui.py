@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import queue
 import threading
@@ -294,6 +295,9 @@ class PakRipperGUI(tk.Tk):
                 extracted = 0
                 failed = 0
                 total_written = 0
+                progress_lock = threading.Lock()
+
+                file_jobs: list[tuple[int, object, str, Path]] = []
 
                 for i, (e, safe_rel) in enumerate(extract_entries):
                     if self.stop_event.is_set():
@@ -312,10 +316,16 @@ class PakRipperGUI(tk.Tk):
                         continue
 
                     out_path = out_root / safe_rel
+                    file_jobs.append((i, e, safe_rel, out_path))
 
-                    self.q.put(("log", f"- Extracting: {safe_rel}"))
+                max_workers = min(8, max(2, (os.cpu_count() or 2)))
 
-                    f.seek(e.file_offset, os.SEEK_SET)
+                def extract_one(job: tuple[int, object, str, Path]):
+                    index, entry, safe_relpath, out_path = job
+                    if self.stop_event.is_set():
+                        return ("stopped", safe_relpath, None)
+
+                    self.q.put(("log", f"- Extracting: {safe_relpath}"))
 
                     last_written = 0
 
@@ -324,48 +334,73 @@ class PakRipperGUI(tk.Tk):
                         if expected and expected > 0:
                             delta = max(0, written - last_written)
                             if delta:
-                                total_written += delta
+                                with progress_lock:
+                                    total_written += delta
+                                    current_total = total_written
                                 last_written = written
-                                self.q.put(("pbar1_val", min(total_written, total_expected_bytes)))
+                                self.q.put(("pbar1_val", min(current_total, total_expected_bytes)))
 
                     try:
-                        deflate_stream_to_file(
-                            f=f,
-                            out_path=out_path,
-                            expected_out=e.size_decompressed if e.size_decompressed > 0 else None,
-                            progress_cb=progress_cb,
-                            stop_flag=self.stop_event,
-                            context_label=f"file#{i} off={e.file_offset} size={e.size_decompressed}",
-                            debug_dir=debug_dir,
-                            debug_meta={
-                                "filename": e.filename,
-                                "safe_relpath": safe_rel,
-                                "file_index": i,
-                                "file_offset": e.file_offset,
-                                "compressed_size": e.size_compressed,
-                                "decompressed_size": e.size_decompressed,
-                                "compression_method": e.compression_method,
-                                "flags": e.flags,
-                                "crc32": f"0x{e.crc32:08X}",
-                            },
-                        )
-                        extracted += 1
-                        self.q.put(("pbar2_val", extracted))
+                        with pak_path.open("rb") as worker_file:
+                            worker_file.seek(entry.file_offset, os.SEEK_SET)
+                            deflate_stream_to_file(
+                                f=worker_file,
+                                out_path=out_path,
+                                expected_out=entry.size_decompressed if entry.size_decompressed > 0 else None,
+                                progress_cb=progress_cb,
+                                stop_flag=self.stop_event,
+                                context_label=f"file#{index} off={entry.file_offset} size={entry.size_decompressed}",
+                                debug_dir=debug_dir,
+                                debug_meta={
+                                    "filename": entry.filename,
+                                    "safe_relpath": safe_relpath,
+                                    "file_index": index,
+                                    "file_offset": entry.file_offset,
+                                    "compressed_size": entry.size_compressed,
+                                    "decompressed_size": entry.size_decompressed,
+                                    "compression_method": entry.compression_method,
+                                    "flags": entry.flags,
+                                    "crc32": f"0x{entry.crc32:08X}",
+                                },
+                            )
                         if last_written and total_expected_bytes:
-                            self.q.put(("pbar1_val", min(total_written, total_expected_bytes)))
+                            with progress_lock:
+                                current_total = total_written
+                            self.q.put(("pbar1_val", min(current_total, total_expected_bytes)))
+                        return ("ok", safe_relpath, None)
                     except Exception as file_ex:
-                        failed += 1
-                        if e.size_decompressed and e.size_decompressed > 0:
-                            remaining = max(0, e.size_decompressed - last_written)
+                        if entry.size_decompressed and entry.size_decompressed > 0:
+                            remaining = max(0, entry.size_decompressed - last_written)
                             if remaining:
-                                total_written += remaining
-                                self.q.put(("pbar1_val", min(total_written, total_expected_bytes)))
-                        self.q.put(("pbar2_val", extracted + failed))
-                        # Log details and continue (PakRipper-style behavior)
-                        self.q.put(("log", f"  ! Failed: {safe_rel}"))
-                        self.q.put(("log", f"    Offset: {e.file_offset}  ExpectedOut: {e.size_decompressed}  Method: {e.compression_method}"))
-                        self.q.put(("log", f"    Error: {file_ex}"))
-                        continue
+                                with progress_lock:
+                                    total_written += remaining
+                                    current_total = total_written
+                                self.q.put(("pbar1_val", min(current_total, total_expected_bytes)))
+                        return ("fail", safe_relpath, file_ex)
+
+                if file_jobs:
+                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        futures = {executor.submit(extract_one, job): job for job in file_jobs}
+                        for future in as_completed(futures):
+                            status, safe_rel, err = future.result()
+                            if status == "ok":
+                                extracted += 1
+                                self.q.put(("pbar2_val", extracted + failed))
+                            elif status == "fail":
+                                failed += 1
+                                self.q.put(("pbar2_val", extracted + failed))
+                                job = futures[future]
+                                _, entry, safe_relpath, _ = job
+                                self.q.put(("log", f"  ! Failed: {safe_relpath}"))
+                                self.q.put(("log", f"    Offset: {entry.file_offset}  ExpectedOut: {entry.size_decompressed}  Method: {entry.compression_method}"))
+                                self.q.put(("log", f"    Error: {err}"))
+                            elif status == "stopped":
+                                break
+
+                            if self.stop_event.is_set():
+                                for pending in futures:
+                                    pending.cancel()
+                                break
 
                 self.q.put(("log", ""))
                 if self.stop_event.is_set():
